@@ -1,0 +1,20 @@
+# Environment variables and credentials
+.env
+.env.*
+*.env
+
+# Python virtual environment
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local paper cache
+papers/
+
+# macOS metadata
+.DS_Store
