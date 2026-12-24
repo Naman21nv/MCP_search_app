@@ -75,4 +75,3 @@ uv run python -m unittest discover -s tests -v
 ## Repository Notes
 
 - `agent.py` and `nativetoolcall.ipynb` are earlier pre-MCP standalone tool-calling examples kept for reference. They do not share `server.py`'s slug sanitization or atomic writes.
-- `src/mcp_pratice/__init__.py` is the initial `uv` package scaffold and is not used by `server.py` or `client.py`.

@@ -1,7 +1,7 @@
 [project]
 name = "mcp-pratice"
 version = "0.1.0"
-description = "Add your description here"
+description = "MCP-based arXiv research agent with STDIO and Streamable HTTP transports, tools, resources, prompts, completions, subscriptions, and MRTR elicitation"
 readme = "README.md"
 authors = [
     { name = "naman21nv", email = "naman23nv@gmail.com" }
@@ -15,9 +15,5 @@ dependencies = [
     "python-dotenv>=1.0.0",
 ]
 
-[project.scripts]
-mcp-pratice = "mcp_pratice:main"
-
-[build-system]
-requires = ["uv_build>=0.13.5,<0.14.0"]
-build-backend = "uv_build"
+[tool.uv]
+package = false
