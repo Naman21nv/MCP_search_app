@@ -382,35 +382,62 @@ def find_saved_paper(paper_id: str, paper_dir: Path | None = None) -> Paper | No
     return None
 
 
-def _fetch_arxiv_papers(topic: str, max_results: int) -> list[Paper]:
-    """Run the synchronous arXiv API query off the asyncio event loop.
+async def _stream_arxiv_papers(topic: str, max_results: int) -> AsyncIterator[Paper]:
+    """Yield arXiv papers incrementally while keeping blocking I/O off the event loop.
+
+    Runs the synchronous `arxiv.Client.results()` generator in a worker thread
+    and forwards each normalized `Paper` onto an `asyncio.Queue` as it arrives so
+    callers can emit real-time progress notifications.
 
     Args:
         topic: Search query string sent to arXiv.
         max_results: Maximum number of results to fetch.
 
-    Returns:
-        List of normalized `Paper` objects.
+    Yields:
+        Normalized `Paper` objects as soon as each result is fetched.
     """
-    arxiv_client = arxiv.Client()
-    search = arxiv.Search(
-        query=topic,
-        max_results=max_results,
-        sort_by=arxiv.SortCriterion.Relevance,
-    )
-    papers: list[Paper] = []
-    for result in arxiv_client.results(search):
-        papers.append(
-            Paper(
-                paper_id=result.get_short_id(),
-                title=result.title,
-                authors=[author.name for author in result.authors],
-                summary=result.summary,
-                pdf_url=result.pdf_url or "",
-                published=str(result.published.date()),
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    stop_event = threading.Event()
+
+    def _produce() -> None:
+        try:
+            arxiv_client = arxiv.Client()
+            search = arxiv.Search(
+                query=topic,
+                max_results=max_results,
+                sort_by=arxiv.SortCriterion.Relevance,
             )
-        )
-    return papers
+            for result in arxiv_client.results(search):
+                if stop_event.is_set():
+                    break
+                paper = Paper(
+                    paper_id=result.get_short_id(),
+                    title=result.title,
+                    authors=[author.name for author in result.authors],
+                    summary=result.summary,
+                    pdf_url=result.pdf_url or "",
+                    published=str(result.published.date()),
+                )
+                loop.call_soon_threadsafe(queue.put_nowait, ("item", paper))
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+    producer_task = asyncio.create_task(asyncio.to_thread(_produce))
+    try:
+        while True:
+            kind, payload = await queue.get()
+            if kind == "item":
+                yield payload
+            elif kind == "error":
+                raise payload
+            else:
+                break
+    finally:
+        stop_event.set()
+        await producer_task
 
 
 async def _notify_storage_updated(ctx: Context | None, topic_slug: str) -> None:
@@ -471,8 +498,16 @@ async def search_papers(
     if ctx is not None:
         await ctx.report_progress(0, max_results, f"Querying arXiv for '{topic}'...")
 
+    papers: list[Paper] = []
     try:
-        papers = await asyncio.to_thread(_fetch_arxiv_papers, topic, max_results)
+        async for paper in _stream_arxiv_papers(topic, max_results):
+            papers.append(paper)
+            if ctx is not None:
+                await ctx.report_progress(
+                    len(papers),
+                    max_results,
+                    f"Fetched {paper.paper_id}",
+                )
     except Exception as exc:
         logger.exception("arXiv search failed")
         await _emit_log(ctx, "error", f"arXiv search failed for '{topic}': {exc}")
@@ -480,11 +515,11 @@ async def search_papers(
 
     total = len(papers)
     if ctx is not None:
-        # Report against actual count so fewer-than-requested results still hit 100%.
-        for idx, paper in enumerate(papers, start=1):
-            await ctx.report_progress(idx, total or 1, f"Fetched {paper.paper_id}")
+        # Finalize progress at 100% when arXiv returns fewer papers than requested.
         if total == 0:
             await ctx.report_progress(1, 1, "No matching papers found")
+        elif total < max_results:
+            await ctx.report_progress(total, total, f"Completed ({total} paper(s))")
 
     paper_dir = _get_paper_dir(ctx)
     file_path = get_topic_file(topic, paper_dir)
@@ -988,29 +1023,48 @@ def literature_review(topic: str, depth: str = "concise") -> list[PromptMessage]
 # Completions (Prompt & Resource Template Argument Autocomplete)
 # --------------------------------------------------
 
+COMPARE_FOCUS_OPTIONS = ("methodology", "architecture", "results", "limitations")
+REVIEW_DEPTH_OPTIONS = ("concise", "detailed", "comprehensive")
+
+
+def _build_completion(candidates: list[str], prefix: str) -> Completion:
+    """Return a prefix-filtered `Completion` capped at 20 items."""
+    matches = [item for item in candidates if item.lower().startswith(prefix.lower())]
+    return Completion(values=matches[:20], total=len(matches), has_more=len(matches) > 20)
+
+
 @mcp.completion()
 async def handle_completion(ref: Any, argument: Any, _context: Any) -> Completion | None:
-    """Return prefix-matched autocomplete suggestions for `paper_id` and `topic`.
+    """Return prefix-matched autocomplete suggestions for prompt and template args.
 
-    Caps suggestions at 20 items and sets `has_more` when more matches exist.
+    Supports `paper_id`, comma-separated `paper_ids`, `topic`, `focus`, and
+    `depth`. Caps suggestions at 20 items and sets `has_more` when truncated.
     """
-    prefix = (argument.value or "").lower()
+    raw_value = argument.value or ""
 
-    if argument.name == "paper_id":
-        if isinstance(ref, (ResourceTemplateReference, PromptReference)):
-            matches = [
-                pid for pid in sorted(list_all_saved_papers().keys())
-                if pid.lower().startswith(prefix)
-            ]
-            return Completion(values=matches[:20], total=len(matches), has_more=len(matches) > 20)
+    if argument.name == "paper_id" and isinstance(ref, (ResourceTemplateReference, PromptReference)):
+        return _build_completion(sorted(list_all_saved_papers().keys()), raw_value)
 
-    if argument.name == "topic":
-        if isinstance(ref, (ResourceTemplateReference, PromptReference)):
-            matches = [
-                slug for slug in list_all_saved_topics()
-                if slug.lower().startswith(prefix)
-            ]
-            return Completion(values=matches[:20], total=len(matches), has_more=len(matches) > 20)
+    if argument.name == "paper_ids" and isinstance(ref, PromptReference):
+        parts = [item.strip() for item in raw_value.split(",")]
+        selected = {item for item in parts[:-1] if item}
+        current_prefix = parts[-1].lower()
+        leading = ",".join(parts[:-1]) + "," if len(parts) > 1 else ""
+        candidates = [
+            f"{leading}{pid}"
+            for pid in sorted(list_all_saved_papers().keys())
+            if pid not in selected and pid.lower().startswith(current_prefix)
+        ]
+        return Completion(values=candidates[:20], total=len(candidates), has_more=len(candidates) > 20)
+
+    if argument.name == "topic" and isinstance(ref, (ResourceTemplateReference, PromptReference)):
+        return _build_completion(list_all_saved_topics(), raw_value)
+
+    if argument.name == "focus" and isinstance(ref, PromptReference):
+        return _build_completion(list(COMPARE_FOCUS_OPTIONS), raw_value)
+
+    if argument.name == "depth" and isinstance(ref, PromptReference):
+        return _build_completion(list(REVIEW_DEPTH_OPTIONS), raw_value)
 
     return Completion(values=[], total=0, has_more=False)
 

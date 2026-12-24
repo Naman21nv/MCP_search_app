@@ -9,11 +9,14 @@ import asyncio
 import contextlib
 import io
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import uvicorn
 
 import server
 from client import (
@@ -158,8 +161,10 @@ class TestMCPModern2026(_SeededPaperTestCase):
             self.assertIn("SEP-2577", roots_json["message"])
 
             # Fewer results than max_results still completes progress at 1/1
-            fake_result = _make_fake_arxiv_result("2401.00001", "Mocked MCP Paper")
-            with patch.object(server.arxiv.Client, "results", return_value=[fake_result]):
+            def _yielding_results(_self, _search):
+                yield _make_fake_arxiv_result("2401.00001", "Mocked MCP Paper")
+
+            with patch.object(server.arxiv.Client, "results", _yielding_results):
                 search_res = await mcp_client.call_tool(
                     "search_papers",
                     {"topic": "mcp agents", "max_results": 5},
@@ -167,6 +172,7 @@ class TestMCPModern2026(_SeededPaperTestCase):
                 )
             search_json = json.loads(serialize_tool_result(search_res))
             self.assertEqual(search_json["total_results"], 1)
+            self.assertEqual(progress_events[1][:2], (1, 5))
             self.assertEqual(progress_events[-1][:2], (1, 1))
 
             # Missing paper/topic resources raise -32602 (ResourceNotFoundError, SEP-2164)
@@ -188,12 +194,27 @@ class TestMCPModern2026(_SeededPaperTestCase):
             self.assertIn("transformers", index_data["topics"])
             self.assertNotIn("corrupt_topic", index_data["topics"])
 
-            # Completions
+            # Completions (paper_id, comma-separated paper_ids, topic, focus, depth)
             comp_paper = await mcp_client.complete(
                 PromptReference(type="ref/prompt", name="analyze_paper"),
                 {"name": "paper_id", "value": "1706"},
             )
             self.assertEqual(comp_paper.completion.values, ["1706.03762"])
+            comp_pair = await mcp_client.complete(
+                PromptReference(type="ref/prompt", name="compare_papers"),
+                {"name": "paper_ids", "value": "1706.03762,2401"},
+            )
+            self.assertEqual(comp_pair.completion.values, ["1706.03762,2401.00001"])
+            comp_focus = await mcp_client.complete(
+                PromptReference(type="ref/prompt", name="compare_papers"),
+                {"name": "focus", "value": "arch"},
+            )
+            self.assertEqual(comp_focus.completion.values, ["architecture"])
+            comp_depth = await mcp_client.complete(
+                PromptReference(type="ref/prompt", name="literature_review"),
+                {"name": "depth", "value": "comp"},
+            )
+            self.assertEqual(comp_depth.completion.values, ["comprehensive"])
             comp_topic = await mcp_client.complete(
                 ResourceTemplateReference(type="ref/resource", uri="papers://topic/{topic}"),
                 {"name": "topic", "value": "mcp"},
@@ -498,6 +519,43 @@ class TestClientHelpersAndHTTP(_SeededPaperTestCase):
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["server"], "research")
+
+    async def test_streamable_http_mcp_round_trip(self) -> None:
+        """Start the stateless Streamable HTTP server and verify real `/mcp` JSON-RPC calls."""
+        app = server.mcp.streamable_http_app(stateless_http=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        http_server = uvicorn.Server(config)
+        serve_task = asyncio.create_task(http_server.serve())
+        try:
+            while not http_server.started:
+                if serve_task.done():
+                    await serve_task
+                await asyncio.sleep(0.02)
+
+            async with Client(f"http://127.0.0.1:{port}/mcp") as mcp_client:
+                self.assertEqual(mcp_client.protocol_version, "2026-07-28")
+                tools_res = await mcp_client.list_tools()
+                self.assertIn("search_papers", {t.name for t in tools_res.tools})
+
+                info_json = json.loads(
+                    serialize_tool_result(
+                        await mcp_client.call_tool("extract_info", {"paper_id": "1706.03762"})
+                    )
+                )
+                self.assertTrue(info_json["found"])
+                self.assertEqual(info_json["paper"]["title"], "Attention Is All You Need")
+
+                paper_json = json.loads(
+                    serialize_resource_result(await mcp_client.read_resource("papers://1706.03762"))
+                )
+                self.assertEqual(paper_json["paper_id"], "1706.03762")
+        finally:
+            http_server.should_exit = True
+            await serve_task
 
 
 if __name__ == "__main__":
